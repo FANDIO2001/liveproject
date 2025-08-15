@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>HLS Viewer</title>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+</head>
+<body>
+<h1>HLS Live Viewer</h1>
+<label for="roomId">Room ID:</label>
+<input id="roomId" value="">
+<button onclick="playStream()">Play</button>
+<br><br>
+<video id="video" controls autoplay muted playsinline width="640" height="360"></video>
+<script>
+function playStream() {
+    const roomId = document.getElementById('roomId').value.trim();
+    if (!roomId) {
+        alert('Please enter a Room ID');
+        return;
+    }
+    const video = document.getElementById('video');
+    const hlsUrl = `/stream/${roomId}/master.m3u8`;
+    if (Hls.isSupported()) {
+        const hls = new Hls();
+        hls.loadSource(hlsUrl);
+        hls.attachMedia(video);
+
+    hls.on(Hls.Events.LEVEL_LOADED, (evt, data) => {
+      if (data && data.details && data.details.live) {
+        try { hls.startLoad(-1); } catch(e) {}
+      }
+    });
+    hls.on(Hls.Events.MANIFEST_PARSED, () => { try { video.play(); } catch {} });
+
+        hls.on(Hls.Events.MANIFEST_PARSED, function() {
+            video.play();
+        });
+    } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+        video.src = hlsUrl;
+        video.addEventListener('loadedmetadata', function() {
+            video.play();
+        });
+    } else {
+        alert('Your browser does not support HLS.');
+    }
+}
+</script>
+</body>
+</html>

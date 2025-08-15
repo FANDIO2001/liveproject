@@ -1,0 +1,140 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WebRTC Streamer</title>
+  <style>
+    body{font-family:system-ui,Arial,sans-serif;margin:20px}
+    video{width:100%;max-width:720px;background:#000;border-radius:12px}
+    .row{margin:8px 0}
+    button{padding:10px 16px;border-radius:10px;border:1px solid #ccc;cursor:pointer}
+    input{padding:8px 12px;border-radius:8px;border:1px solid #ccc}
+    #log{white-space:pre-wrap;font-family:ui-monospace,Consolas,monospace;background:#f6f6f6;padding:10px;border-radius:10px}
+  </style>
+</head>
+<body>
+  <h1>WebRTC Streamer</h1>
+  <div class="row">
+    <label>Room ID: <input id="roomId" placeholder="demo-1" value="stream-" + Math.floor(Date.now()/1000)></label>
+  </div>
+  <div class="row">
+    <button id="startBtn">Start Camera</button>
+    <button id="goLiveBtn" disabled>Go Live</button>
+    <button id="stopBtn" disabled>Stop</button>
+  </div>
+  <video id="preview" playsinline muted autoplay></video>
+  <div id="log"></div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const socket = io();
+const roomIdEl = document.getElementById('roomId');
+const startBtn = document.getElementById('startBtn');
+const goLiveBtn = document.getElementById('goLiveBtn');
+const stopBtn = document.getElementById('stopBtn');
+const preview = document.getElementById('preview');
+const logEl = document.getElementById('log');
+let localStream = null;
+let peers = new Map();
+
+function log(...a){ logEl.textContent += a.join(' ') + "\\n"; console.log(...a); }
+
+startBtn.onclick = async () => {
+  try {
+    localStream = await navigator.mediaDevices.getUserMedia({ video:true, audio:true });
+    preview.srcObject = localStream;
+    goLiveBtn.disabled = false;
+    startBtn.disabled = true;
+    log('Camera started.');
+  } catch (e) { alert('Could not access camera/mic: ' + e.message); }
+};
+
+goLiveBtn.onclick = async () => {
+  const roomId = roomIdEl.value.trim();
+  if (!roomId) return alert('Enter room ID');
+  socket.emit('join-as-broadcaster', roomId);
+  log('Joined as broadcaster in room', roomId);
+  goLiveBtn.disabled = true;
+  stopBtn.disabled = false;
+};
+
+stopBtn.onclick = () => {
+  for (const [, pc] of peers) try { pc.close(); } catch {}
+  peers.clear();
+  stopIngest();
+  log('Stopped live.');
+  goLiveBtn.disabled = false;
+  stopBtn.disabled = true;
+};
+
+socket.on('viewer-joined', async ({ viewerId, roomId }) => {
+  log('Viewer joined', viewerId, 'in room', roomId);
+  const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+  localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+  pc.onicecandidate = ev => {
+    if (ev.candidate) socket.emit('signal', { to: viewerId, data: { type:'ice-candidate', candidate: ev.candidate } });
+  };
+  const offer = await pc.createOffer({ offerToReceiveVideo: false, offerToReceiveAudio: false });
+  await pc.setLocalDescription(offer);
+  socket.emit('signal', { to: viewerId, data: { type:'offer', sdp: offer.sdp } });
+  peers.set(viewerId, pc);
+});
+
+socket.on('signal', async ({ from, data }) => {
+  const pc = peers.get(from);
+  if (!pc) return;
+  if (data.type === 'answer') {
+    await pc.setRemoteDescription({ type: 'answer', sdp: data.sdp });
+  } else if (data.type === 'ice-candidate' && data.candidate) {
+    try { await pc.addIceCandidate(data.candidate); } catch (e) { console.warn(e); }
+  }
+});
+
+// --- WebSocket ingest for HLS ---
+let wsIngest = null;
+let mediaRecorder = null;
+function pickMime() {
+  const c = [
+    'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+    'video/webm;codecs=vp8,opus',
+    'video/webm;codecs=vp9,opus'
+  ];
+  for (const m of c) { if (window.MediaRecorder && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) return m; }
+  return '';
+}
+function startIngest(roomId) {
+  const mime = pickMime();
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const url = `${proto}://${location.host}/ingest?roomId=${encodeURIComponent(roomId)}&mime=${encodeURIComponent(mime)}`;
+  wsIngest = new WebSocket(url);
+  wsIngest.binaryType = 'arraybuffer';
+  wsIngest.onopen = () => {
+    log('Ingest open; starting MediaRecorder:', mime || '(auto)');
+    try { mediaRecorder = mime ? new MediaRecorder(localStream, { mimeType: mime,}) : new MediaRecorder(localStream); }
+    catch (e) { return alert('MediaRecorder not supported: ' + e.message); }
+    mediaRecorder.ondataavailable = async (ev) => {
+      if (ev.data && ev.data.size > 0 && wsIngest && wsIngest.readyState === 1) {
+        const buf = await ev.data.arrayBuffer();
+        wsIngest.send(buf);
+      }
+    };
+    mediaRecorder.onstop = () => { if (wsIngest && wsIngest.readyState === 1) wsIngest.close(); wsIngest = null; };
+    mediaRecorder.start(1000);
+  };
+}
+function stopIngest() {
+  if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+  if (wsIngest && wsIngest.readyState === 1) wsIngest.close();
+  wsIngest = null; mediaRecorder = null;
+}
+const _origLive = goLiveBtn.onclick;
+goLiveBtn.onclick = () => {
+  _origLive();
+  const r = roomIdEl.value.trim();
+  if (r) startIngest(r);
+  stopBtn.disabled = false;
+};
+</script>
+</body>
+</html>
